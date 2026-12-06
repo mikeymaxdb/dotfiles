@@ -4,7 +4,9 @@
 # Requires bash 3.2+ and mikefarah/yq v4.
 #
 # Usage: mux [-k | -r | -c | -e | -ce | -er] <name>
+#        mux -ka
 #   -k  Kill session <name>. No config needed.
+#   -ka Kill all tmux sessions, with or without a config.
 #   -r  Reload: kill session <name> and start it again from its config.
 #   -c  Create config <name> from a template. Fails if it exists.
 #   -e  Edit config <name> with $VISUAL, $EDITOR or vi.
@@ -34,29 +36,51 @@ configDir="${XDG_CONFIG_HOME:-$HOME/.config}/tmuxWorkspaces"
 # Arguments
 # ---------------------------------------------------------------------------
 
+# A missing folder or server is an empty list, not an error.
 listConfigs(){
-    echo "Available: $(ls "$configDir" 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')"
+    echo "Available:"
+    ls "$configDir" 2>/dev/null | sed -n 's/\.yml$//p' | sed 's/^/    /' || true
+}
+
+listSessions(){
+    echo "Running:"
+    tmux list-sessions -F '#{session_name}' 2>/dev/null | sed 's/^/    /' || true
 }
 
 usage(){
     echo "Usage: mux [-k | -r | -c | -e | -ce | -er] <name>" >&2
+    echo "       mux -ka" >&2
     listConfigs >&2
+    listSessions >&2
     exit 2
 }
 
 action=open
 create=false
 edit=false
-while getopts krce opt; do
+all=false
+while getopts krcea opt; do
     case "$opt" in
         k) [[ $action == open ]] || usage; action=kill ;;
         r) [[ $action == open ]] || usage; action=reload ;;
         c) create=true ;;
         e) edit=true ;;
+        a) all=true ;;
         *) usage ;;
     esac
 done
 shift $(( OPTIND - 1 ))
+
+# -a only works as -ka, with no name.
+if $all; then
+    [[ $action == kill && $# -eq 0 ]] && ! $create && ! $edit || usage
+    if ! tmux has-session 2>/dev/null; then
+        echo "No sessions" >&2
+        exit 1
+    fi
+    # The server exits with its last session: same as killing each one.
+    exec tmux kill-server
+fi
 
 [[ $# -eq 1 && -n $1 ]] || usage
 
