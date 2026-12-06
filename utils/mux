@@ -1,7 +1,7 @@
-#!/bin/sh
+#!/usr/bin/env bash
 #
 # Opens a tmux session with windows and panes described in a YAML file.
-# Requires mikefarah/yq v4.
+# Requires bash 3.2+ and mikefarah/yq v4.
 #
 # Usage: mux [-k | -r | -c | -e | -ce | -er] <name>
 #   -k  Kill session <name>. No config needed.
@@ -26,9 +26,13 @@
 # their sub-panes are stacked, and so on.
 # YAML anchors and aliases are allowed.
 
-set -eu
+set -euo pipefail
 
 configDir="${XDG_CONFIG_HOME:-$HOME/.config}/tmuxWorkspaces"
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
 
 listConfigs(){
     echo "Available: $(ls "$configDir" 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')"
@@ -41,31 +45,33 @@ usage(){
 }
 
 action=open
-create=0
-edit=0
+create=false
+edit=false
 while getopts krce opt; do
     case "$opt" in
-        k) [ "$action" = open ] || usage; action=kill ;;
-        r) [ "$action" = open ] || usage; action=reload ;;
-        c) create=1 ;;
-        e) edit=1 ;;
+        k) [[ $action == open ]] || usage; action=kill ;;
+        r) [[ $action == open ]] || usage; action=reload ;;
+        c) create=true ;;
+        e) edit=true ;;
         *) usage ;;
     esac
 done
 shift $(( OPTIND - 1 ))
 
-if [ $# -ne 1 ] || [ -z "$1" ]; then
-    usage
-fi
+[[ $# -eq 1 && -n $1 ]] || usage
 
 # -c and -e work on configs: not with -k. With -r, the session reloads after.
-if [ $(( create + edit )) -gt 0 ] && [ "$action" = kill ]; then
+if [[ $action == kill ]] && { $create || $edit; }; then
     usage
 fi
 
 sessionName=$1
 
-if [ "$action" = kill ]; then
+# ---------------------------------------------------------------------------
+# Kill, create, edit
+# ---------------------------------------------------------------------------
+
+if [[ $action == kill ]]; then
     if ! tmux has-session -t "=$sessionName" 2>/dev/null; then
         echo "No session: $sessionName" >&2
         exit 1
@@ -74,17 +80,23 @@ if [ "$action" = kill ]; then
 fi
 
 # The name becomes a file name: no path separators.
-case "$sessionName" in
-    */*)
-        echo "Invalid name: $sessionName" >&2
-        exit 2
-        ;;
-esac
+if [[ $sessionName == */* ]]; then
+    echo "Invalid name: $sessionName" >&2
+    exit 2
+fi
 
 configPath="$configDir/$sessionName.yml"
 
-if [ "$create" -eq 1 ]; then
-    if [ -e "$configPath" ]; then
+requireConfig(){
+    if [[ ! -f $configPath ]]; then
+        echo "No config: $configPath" >&2
+        listConfigs >&2
+        exit 1
+    fi
+}
+
+if $create; then
+    if [[ -e $configPath ]]; then
         echo "Config exists: $configPath" >&2
         exit 1
     fi
@@ -103,13 +115,9 @@ TEMPLATE
     echo "Created $configPath"
 fi
 
-if [ "$edit" -eq 1 ]; then
-    if [ ! -f "$configPath" ]; then
-        echo "No config: $configPath" >&2
-        listConfigs >&2
-        exit 1
-    fi
-    if [ "$action" != reload ]; then
+if $edit; then
+    requireConfig
+    if [[ $action != reload ]]; then
         exec ${VISUAL:-${EDITOR:-vi}} "$configPath"
     fi
     # Editor failed: keep the old session.
@@ -119,22 +127,29 @@ if [ "$edit" -eq 1 ]; then
     fi
 fi
 
-if [ "$create" -eq 1 ] && [ "$action" != reload ]; then
+if $create && [[ $action != reload ]]; then
     exit 0
 fi
 
-if [ ! -f "$configPath" ]; then
-    echo "No config: $configPath" >&2
-    listConfigs >&2
-    exit 1
-fi
+requireConfig
 
-# Config as JSON with aliases expanded. Read once.
-config=$(yq -o json 'explode(.)' "$configPath")
+# ---------------------------------------------------------------------------
+# Config: a tree of nodes. A node is a window or a pane.
+#
+# Node i is stored in parallel arrays:
+#   nodeDepth[i]     0 for a window, +1 per level of 'panes'
+#   nodeName[i]      window name (windows only)
+#   nodePath[i]      absolute path
+#   nodeCmd[i]       command, or empty
+#   nodeChildren[i]  child node indices, space separated; empty for a leaf
+# ---------------------------------------------------------------------------
 
-query(){
-    printf '%s' "$config" | yq -p json -r "$1"
-}
+nodeDepth=()
+nodeName=()
+nodePath=()
+nodeCmd=()
+nodeChildren=()
+windows=()
 
 # resolvePath <base> <path>
 resolvePath(){
@@ -146,53 +161,138 @@ resolvePath(){
     esac
 }
 
-otherDirection(){
-    [ "$1" = '-h' ] && echo '-v' || echo '-h'
+# Prints one line per node in pre-order, with one yq call.
+# Fields, separated by $sep: depth, window name, path, command.
+sep=$'\037'
+flattenConfig(){
+    SEP=$sep yq -r '
+        explode(.)
+        | .. | select(tag == "!!map")
+        | select((path | length) == 2 or ((path | length) > 2 and (path | .[-2]) == "panes"))
+        | [((path | length) - 2) / 2, (path | .[1]), (.path // "."), (.cmd // "")]
+        | join(strenv(SEP))
+    ' "$configPath"
 }
 
-# splitPane <paneId> <direction> <count>
-# Splits a pane into <count> equal panes. Prints the pane ids in order.
-splitPane(){
-    printf '%s\n' "$1"
-    last=$1
-    i=1
-    while [ "$i" -lt "$3" ]; do
-        remaining=$(( $3 - i + 1 ))
-        size=$(( 100 * (remaining - 1) / remaining ))
-        last=$(tmux split-window -d -t "$last" "$2" -l "${size}%" -P -F '#{pane_id}')
-        printf '%s\n' "$last"
+# Fills the node arrays from flattenConfig output.
+# In pre-order, a node's parent is the last node seen one level up.
+loadNodes(){
+    local depth name rawPath cmd parent parentPath
+    local lastAtDepth=()
+    local i=0
+    while IFS=$sep read -r depth name rawPath cmd; do
+        if (( depth == 0 )); then
+            parentPath=$HOME
+            windows+=("$i")
+        else
+            parent=${lastAtDepth[depth - 1]}
+            parentPath=${nodePath[parent]}
+            nodeChildren[parent]+="$i "
+        fi
+        nodeDepth[i]=$depth
+        nodeName[i]=$name
+        nodePath[i]=$(resolvePath "$parentPath" "$rawPath")
+        nodeCmd[i]=$cmd
+        nodeChildren[i]=''
+        lastAtDepth[depth]=$i
         i=$(( i + 1 ))
     done
 }
 
-# layoutPane <paneId> <node expression> <base path> <direction>
-# Subshell body: variables do not leak between recursive calls.
-layoutPane()(
-    paneId=$1
-    node=$2
-    path=$(resolvePath "$3" "$(query "$node.path // \".\"")")
-    count=$(query "$node.panes | length")
+plan=$(flattenConfig)
+if [[ -z $plan ]]; then
+    echo "No windows in $configPath" >&2
+    exit 1
+fi
+loadNodes <<< "$plan"
 
-    if [ "$count" -eq 0 ]; then
-        tmux respawn-pane -k -t "$paneId" -c "$path"
-        cmd=$(query "$node.cmd // \"\"")
-        if [ -n "$cmd" ]; then
-            tmux send-keys -t "$paneId" -l "$cmd"
-            tmux send-keys -t "$paneId" Enter
-        fi
-        exit 0
-    fi
+# ---------------------------------------------------------------------------
+# Layout
+# ---------------------------------------------------------------------------
 
-    j=0
-    for childId in $(splitPane "$paneId" "$4" "$count"); do
-        layoutPane "$childId" "$node.panes[$j]" "$path" "$(otherDirection "$4")"
-        j=$(( j + 1 ))
+# firstLeafPath <node>
+# A split keeps the old pane for the first child. So a pane's shell must
+# start in the path of the leaf it ends up as: follow first children down.
+firstLeafPath(){
+    local node=$1
+    while [[ -n ${nodeChildren[node]} ]]; do
+        node=${nodeChildren[node]%% *}
     done
-)
+    printf '%s\n' "${nodePath[node]}"
+}
+
+# splitDirection <depth>
+# Even depths split side by side, odd depths stack.
+splitDirection(){
+    if (( $1 % 2 == 0 )); then echo -h; else echo -v; fi
+}
+
+# splitPane <paneId> <direction> <child>...
+# Splits a pane into one equal pane per child. The first child keeps the
+# pane. Prints the pane ids in child order.
+splitPane(){
+    local last=$1 direction=$2
+    shift 2
+    local count=$# k=0 child remaining size
+    for child in "$@"; do
+        if (( k > 0 )); then
+            remaining=$(( count - k + 1 ))
+            size=$(( 100 * (remaining - 1) / remaining ))
+            last=$(tmux split-window -d -t "$last" "$direction" -l "${size}%" \
+                -c "$(firstLeafPath "$child")" -P -F '#{pane_id}')
+        fi
+        printf '%s\n' "$last"
+        k=$(( k + 1 ))
+    done
+}
+
+# sendCommand <paneId> <command>
+sendCommand(){
+    if [[ -n $2 ]]; then
+        tmux send-keys -t "$1" -l "$2"
+        tmux send-keys -t "$1" Enter
+    fi
+}
+
+# layoutNode <node> <paneId>
+# Fills a pane with a node: a leaf runs its command, a parent splits the
+# pane between its children and lays out each child.
+layoutNode(){
+    local node=$1 paneId=$2
+    if [[ -z ${nodeChildren[node]} ]]; then
+        sendCommand "$paneId" "${nodeCmd[node]}"
+        return
+    fi
+    local children=(${nodeChildren[node]})
+    local panes=($(splitPane "$paneId" "$(splitDirection "${nodeDepth[node]}")" "${children[@]}"))
+    local k
+    for k in "${!children[@]}"; do
+        layoutNode "${children[k]}" "${panes[k]}"
+    done
+}
+
+# createWindow <node> <isFirst>
+# Creates the session (first window) or a window. Prints the pane id.
+createWindow(){
+    local node=$1 isFirst=$2
+    local name=${nodeName[node]} startPath
+    startPath=$(firstLeafPath "$node")
+    if $isFirst; then
+        tmux new-session -d -s "$sessionName" -n "$name" -c "$startPath" \
+            -x "$(tput cols 2>/dev/null || echo 200)" -y "$(tput lines 2>/dev/null || echo 50)" \
+            -P -F '#{pane_id}'
+    else
+        tmux new-window -d -t "$sessionName:" -n "$name" -c "$startPath" -P -F '#{pane_id}'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Session
+# ---------------------------------------------------------------------------
 
 # Inside tmux, attach-session fails: switch the current client.
 openSession(){
-    if [ -n "${TMUX:-}" ]; then
+    if [[ -n ${TMUX:-} ]]; then
         exec tmux switch-client -t "=$1"
     else
         exec tmux -2 attach-session -t "=$1"
@@ -203,7 +303,7 @@ openSession(){
 # so a client inside it (maybe running this script) has a target.
 oldSession=''
 if tmux has-session -t "=$sessionName" 2>/dev/null; then
-    if [ "$action" = reload ]; then
+    if [[ $action == reload ]]; then
         oldSession="$sessionName-reload-$$"
         tmux rename-session -t "=$sessionName" "$oldSession"
     else
@@ -211,39 +311,24 @@ if tmux has-session -t "=$sessionName" 2>/dev/null; then
     fi
 fi
 
-windowCount=$(query 'length')
-if [ "$windowCount" -eq 0 ]; then
-    echo "No windows in $configPath" >&2
-    exit 1
-fi
-
 firstPane=''
-i=0
-while [ "$i" -lt "$windowCount" ]; do
-    name=$(query ".[$i] | keys | .[0]")
-    node="(.[$i] | .[])"
-    echo "Creating workspace $name"
-
-    if [ -z "$firstPane" ]; then
-        paneId=$(tmux new-session -d -s "$sessionName" -n "$name" \
-            -x "$(tput cols 2>/dev/null || echo 200)" -y "$(tput lines 2>/dev/null || echo 50)" \
-            -P -F '#{pane_id}')
+for window in "${windows[@]}"; do
+    echo "Creating workspace ${nodeName[window]}"
+    if [[ -z $firstPane ]]; then
+        paneId=$(createWindow "$window" true)
         firstPane=$paneId
     else
-        paneId=$(tmux new-window -d -t "$sessionName:" -n "$name" -P -F '#{pane_id}')
+        paneId=$(createWindow "$window" false)
     fi
-
-    # Window path resolves against $HOME. Default '.' is $HOME.
-    layoutPane "$paneId" "$node" "$HOME" '-h'
-    i=$(( i + 1 ))
+    layoutNode "$window" "$paneId"
 done
 
 tmux select-window -t "$firstPane"
 tmux select-pane -t "$firstPane"
 
-if [ -n "$oldSession" ]; then
+if [[ -n $oldSession ]]; then
     # Switch first: this script can run inside the old session and die with it.
-    if [ -n "${TMUX:-}" ]; then
+    if [[ -n ${TMUX:-} ]]; then
         tmux switch-client -t "=$sessionName"
     fi
     tmux kill-session -t "=$oldSession"
