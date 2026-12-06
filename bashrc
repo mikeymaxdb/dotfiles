@@ -7,6 +7,7 @@ export BAT_THEME='gruvbox-dark'
 
 export PATH="$PATH:$HOME/bin"
 export PATH="$PATH:$HOME/configuration/scripts"
+export PATH="$PATH:$HOME/configuration/utils"
 export PATH="$PATH:$HOME/.npm/bin"
 export PATH="$PATH:$HOME/.local/bin"
 
@@ -88,6 +89,10 @@ fi
 
 if [ -f ~/configuration/bash_aliases ]; then
     . ~/configuration/bash_aliases
+fi
+
+if [ -f ~/configuration/git_aliases ]; then
+    . ~/configuration/git_aliases
 fi
 
 export FZF_DEFAULT_COMMAND='rg --files --no-ignore-vcs --hidden'

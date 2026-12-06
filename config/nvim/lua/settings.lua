@@ -164,6 +164,23 @@ vim.api.nvim_create_autocmd({ 'FocusGained', 'BufEnter', 'CursorHold' }, {
   command = 'checktime',
 })
 
+-- :Q quits all windows. :Q! discards changes.
+vim.api.nvim_create_user_command('Q', function(opts) vim.cmd.qall({ bang = opts.bang }) end, { bang = true })
+
+-- :PackUpdate [names] updates plugins (default: all). With !, skip the confirmation buffer.
+vim.api.nvim_create_user_command('PackUpdate', function(opts)
+  vim.pack.update(#opts.fargs > 0 and opts.fargs or nil, { force = opts.bang })
+end, {
+  bang = true,
+  nargs = '*',
+  complete = function(argLead)
+    return vim.tbl_filter(
+      function(name) return vim.startswith(name, argLead) end,
+      vim.tbl_map(function(p) return p.spec.name end, vim.pack.get(nil, { info = false }))
+    )
+  end,
+})
+
 -- local ExecuteMacroOverVisualRange = function()
 --     -- echo "@".getcmdline()
 --     vim.api.nvim_echo({{'@', 'None'}, {vim.fn.getcmdline(), 'None'}})

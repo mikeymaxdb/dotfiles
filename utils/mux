@@ -1,0 +1,252 @@
+#!/bin/sh
+#
+# Opens a tmux session with windows and panes described in a YAML file.
+# Requires mikefarah/yq v4.
+#
+# Usage: mux [-k | -r | -c | -e | -ce | -er] <name>
+#   -k  Kill session <name>. No config needed.
+#   -r  Reload: kill session <name> and start it again from its config.
+#   -c  Create config <name> from a template. Fails if it exists.
+#   -e  Edit config <name> with $VISUAL, $EDITOR or vi.
+#   -ce Create config <name>, then edit it.
+#   -er Edit config <name>, then reload session <name>.
+# Reads ${XDG_CONFIG_HOME:-~/.config}/tmuxWorkspaces/<name>.yml.
+# The session name is <name>.
+#
+# Format:
+# - <window name>:
+#     path: <dir>            # optional, default ~. Relative to $HOME.
+#     panes:                 # optional, default one pane
+#         - path: <dir>      # optional, default '.'. Relative to parent path.
+#           cmd: <command>   # optional, sent to the shell
+#         - path: <dir>      # a pane with 'panes' is split again
+#           panes: [...]
+#
+# Split direction alternates by depth: window panes are side by side,
+# their sub-panes are stacked, and so on.
+# YAML anchors and aliases are allowed.
+
+set -eu
+
+configDir="${XDG_CONFIG_HOME:-$HOME/.config}/tmuxWorkspaces"
+
+listConfigs(){
+    echo "Available: $(ls "$configDir" 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')"
+}
+
+usage(){
+    echo "Usage: mux [-k | -r | -c | -e | -ce | -er] <name>" >&2
+    listConfigs >&2
+    exit 2
+}
+
+action=open
+create=0
+edit=0
+while getopts krce opt; do
+    case "$opt" in
+        k) [ "$action" = open ] || usage; action=kill ;;
+        r) [ "$action" = open ] || usage; action=reload ;;
+        c) create=1 ;;
+        e) edit=1 ;;
+        *) usage ;;
+    esac
+done
+shift $(( OPTIND - 1 ))
+
+if [ $# -ne 1 ] || [ -z "$1" ]; then
+    usage
+fi
+
+# -c and -e work on configs: not with -k. With -r, the session reloads after.
+if [ $(( create + edit )) -gt 0 ] && [ "$action" = kill ]; then
+    usage
+fi
+
+sessionName=$1
+
+if [ "$action" = kill ]; then
+    if ! tmux has-session -t "=$sessionName" 2>/dev/null; then
+        echo "No session: $sessionName" >&2
+        exit 1
+    fi
+    exec tmux kill-session -t "=$sessionName"
+fi
+
+# The name becomes a file name: no path separators.
+case "$sessionName" in
+    */*)
+        echo "Invalid name: $sessionName" >&2
+        exit 2
+        ;;
+esac
+
+configPath="$configDir/$sessionName.yml"
+
+if [ "$create" -eq 1 ]; then
+    if [ -e "$configPath" ]; then
+        echo "Config exists: $configPath" >&2
+        exit 1
+    fi
+    mkdir -p "$configDir"
+    # noclobber: fail if the file appears between the check and the write.
+    (
+        set -C
+        cat > "$configPath" <<'TEMPLATE'
+# Format: see the header of the mux script.
+- main:
+    path: .
+    panes:
+        - cmd: ''
+TEMPLATE
+    )
+    echo "Created $configPath"
+fi
+
+if [ "$edit" -eq 1 ]; then
+    if [ ! -f "$configPath" ]; then
+        echo "No config: $configPath" >&2
+        listConfigs >&2
+        exit 1
+    fi
+    if [ "$action" != reload ]; then
+        exec ${VISUAL:-${EDITOR:-vi}} "$configPath"
+    fi
+    # Editor failed: keep the old session.
+    if ! ${VISUAL:-${EDITOR:-vi}} "$configPath"; then
+        echo "Editor failed: no reload" >&2
+        exit 1
+    fi
+fi
+
+if [ "$create" -eq 1 ] && [ "$action" != reload ]; then
+    exit 0
+fi
+
+if [ ! -f "$configPath" ]; then
+    echo "No config: $configPath" >&2
+    listConfigs >&2
+    exit 1
+fi
+
+# Config as JSON with aliases expanded. Read once.
+config=$(yq -o json 'explode(.)' "$configPath")
+
+query(){
+    printf '%s' "$config" | yq -p json -r "$1"
+}
+
+# resolvePath <base> <path>
+resolvePath(){
+    case "$2" in
+        /*) printf '%s\n' "$2" ;;
+        '~') printf '%s\n' "$HOME" ;;
+        '~/'*) printf '%s/%s\n' "$HOME" "${2#'~/'}" ;;
+        *) printf '%s/%s\n' "${1%/}" "$2" ;;
+    esac
+}
+
+otherDirection(){
+    [ "$1" = '-h' ] && echo '-v' || echo '-h'
+}
+
+# splitPane <paneId> <direction> <count>
+# Splits a pane into <count> equal panes. Prints the pane ids in order.
+splitPane(){
+    printf '%s\n' "$1"
+    last=$1
+    i=1
+    while [ "$i" -lt "$3" ]; do
+        remaining=$(( $3 - i + 1 ))
+        size=$(( 100 * (remaining - 1) / remaining ))
+        last=$(tmux split-window -d -t "$last" "$2" -l "${size}%" -P -F '#{pane_id}')
+        printf '%s\n' "$last"
+        i=$(( i + 1 ))
+    done
+}
+
+# layoutPane <paneId> <node expression> <base path> <direction>
+# Subshell body: variables do not leak between recursive calls.
+layoutPane()(
+    paneId=$1
+    node=$2
+    path=$(resolvePath "$3" "$(query "$node.path // \".\"")")
+    count=$(query "$node.panes | length")
+
+    if [ "$count" -eq 0 ]; then
+        tmux respawn-pane -k -t "$paneId" -c "$path"
+        cmd=$(query "$node.cmd // \"\"")
+        if [ -n "$cmd" ]; then
+            tmux send-keys -t "$paneId" -l "$cmd"
+            tmux send-keys -t "$paneId" Enter
+        fi
+        exit 0
+    fi
+
+    j=0
+    for childId in $(splitPane "$paneId" "$4" "$count"); do
+        layoutPane "$childId" "$node.panes[$j]" "$path" "$(otherDirection "$4")"
+        j=$(( j + 1 ))
+    done
+)
+
+# Inside tmux, attach-session fails: switch the current client.
+openSession(){
+    if [ -n "${TMUX:-}" ]; then
+        exec tmux switch-client -t "=$1"
+    else
+        exec tmux -2 attach-session -t "=$1"
+    fi
+}
+
+# Reload: move the old session aside. Kill it after the new session exists,
+# so a client inside it (maybe running this script) has a target.
+oldSession=''
+if tmux has-session -t "=$sessionName" 2>/dev/null; then
+    if [ "$action" = reload ]; then
+        oldSession="$sessionName-reload-$$"
+        tmux rename-session -t "=$sessionName" "$oldSession"
+    else
+        openSession "$sessionName"
+    fi
+fi
+
+windowCount=$(query 'length')
+if [ "$windowCount" -eq 0 ]; then
+    echo "No windows in $configPath" >&2
+    exit 1
+fi
+
+firstPane=''
+i=0
+while [ "$i" -lt "$windowCount" ]; do
+    name=$(query ".[$i] | keys | .[0]")
+    node="(.[$i] | .[])"
+    echo "Creating workspace $name"
+
+    if [ -z "$firstPane" ]; then
+        paneId=$(tmux new-session -d -s "$sessionName" -n "$name" \
+            -x "$(tput cols 2>/dev/null || echo 200)" -y "$(tput lines 2>/dev/null || echo 50)" \
+            -P -F '#{pane_id}')
+        firstPane=$paneId
+    else
+        paneId=$(tmux new-window -d -t "$sessionName:" -n "$name" -P -F '#{pane_id}')
+    fi
+
+    # Window path resolves against $HOME. Default '.' is $HOME.
+    layoutPane "$paneId" "$node" "$HOME" '-h'
+    i=$(( i + 1 ))
+done
+
+tmux select-window -t "$firstPane"
+tmux select-pane -t "$firstPane"
+
+if [ -n "$oldSession" ]; then
+    # Switch first: this script can run inside the old session and die with it.
+    if [ -n "${TMUX:-}" ]; then
+        tmux switch-client -t "=$sessionName"
+    fi
+    tmux kill-session -t "=$oldSession"
+fi
+
+openSession "$sessionName"

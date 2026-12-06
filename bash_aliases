@@ -40,10 +40,6 @@ alias netCons='lsof -i'
 alias openPorts='netCons | grep LISTEN'
 alias httpserv='python3 -m http.server'
 
-if [ -f ~/configuration/git_aliases ]; then
-    . ~/configuration/git_aliases
-fi
-
 extract () {
     if [ -f $1 ] ; then
         case $1 in
@@ -64,6 +60,3 @@ extract () {
         echo "'$1' is not a valid file"
     fi
 }
-
-# Work aliases
-# alias sshweb='ssh -t test "cd /www/repos/website ; bash"'
