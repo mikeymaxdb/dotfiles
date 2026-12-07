@@ -3,7 +3,7 @@
 # Opens a tmux session with windows and panes described in a YAML file.
 # Requires bash 3.2+ and mikefarah/yq v4.
 #
-# Usage: mux [-k | -r | -c | -e | -ce | -er] <name>
+# Usage: mux [-k | -r | -v | -c | -e | -ce | -er | -ev] <name>
 #        mux -ka
 #   -k  Kill session <name>. No config needed.
 #   -ka Kill all tmux sessions, with or without a config.
@@ -12,6 +12,8 @@
 #   -e  Edit config <name> with $VISUAL, $EDITOR or vi.
 #   -ce Create config <name>, then edit it.
 #   -er Edit config <name>, then reload session <name>.
+#   -v  Validate config <name>: print errors and the layout. Exit 1 on errors.
+#   -ev Edit config <name>, then validate it.
 # Reads ${XDG_CONFIG_HOME:-~/.config}/tmuxWorkspaces/<name>.yml.
 # The session name is <name>.
 #
@@ -48,7 +50,7 @@ listSessions(){
 }
 
 usage(){
-    echo "Usage: mux [-k | -r | -c | -e | -ce | -er] <name>" >&2
+    echo "Usage: mux [-k | -r | -v | -c | -e | -ce | -er | -ev] <name>" >&2
     echo "       mux -ka" >&2
     listConfigs >&2
     listSessions >&2
@@ -59,10 +61,11 @@ action=open
 create=false
 edit=false
 all=false
-while getopts krcea opt; do
+while getopts krvcea opt; do
     case "$opt" in
         k) [[ $action == open ]] || usage; action=kill ;;
         r) [[ $action == open ]] || usage; action=reload ;;
+        v) [[ $action == open ]] || usage; action=validate ;;
         c) create=true ;;
         e) edit=true ;;
         a) all=true ;;
@@ -84,7 +87,7 @@ fi
 
 [[ $# -eq 1 && -n $1 ]] || usage
 
-# -c and -e work on configs: not with -k. With -r, the session reloads after.
+# -c and -e work on configs: not with -k. With -r or -v, reload or validate after.
 if [[ $action == kill ]] && { $create || $edit; }; then
     usage
 fi
@@ -141,17 +144,17 @@ fi
 
 if $edit; then
     requireConfig
-    if [[ $action != reload ]]; then
+    if [[ $action == open ]]; then
         exec ${VISUAL:-${EDITOR:-vi}} "$configPath"
     fi
     # Editor failed: keep the old session.
     if ! ${VISUAL:-${EDITOR:-vi}} "$configPath"; then
-        echo "Editor failed: no reload" >&2
+        echo "Editor failed: no $action" >&2
         exit 1
     fi
 fi
 
-if $create && [[ $action != reload ]]; then
+if $create && [[ $action == open ]]; then
     exit 0
 fi
 
@@ -163,6 +166,7 @@ requireConfig
 # Node i is stored in parallel arrays:
 #   nodeDepth[i]     0 for a window, +1 per level of 'panes'
 #   nodeName[i]      window name (windows only)
+#   nodeLocation[i]  where the node is in the config, like .[0].main.panes[1]
 #   nodePath[i]      absolute path
 #   nodeCmd[i]       command, or empty
 #   nodeChildren[i]  child node indices, space separated; empty for a leaf
@@ -170,41 +174,61 @@ requireConfig
 
 nodeDepth=()
 nodeName=()
+nodeLocation=()
 nodePath=()
 nodeCmd=()
 nodeChildren=()
 windows=()
 
 # resolvePath <base> <path>
+# Prints an absolute path, without a trailing '/' or a '.' part at the end.
 resolvePath(){
+    local resolved
     case "$2" in
-        /*) printf '%s\n' "$2" ;;
-        '~') printf '%s\n' "$HOME" ;;
-        '~/'*) printf '%s/%s\n' "$HOME" "${2#'~/'}" ;;
-        *) printf '%s/%s\n' "${1%/}" "$2" ;;
+        /*) resolved=$2 ;;
+        '~'|'~/') resolved=$HOME ;;
+        '~/'*) resolved="$HOME/${2#'~/'}" ;;
+        '.'|'./') resolved=$1 ;;
+        *) resolved="${1%/}/$2" ;;
     esac
+    while [[ $resolved == */ && $resolved != / ]]; do
+        resolved=${resolved%/}
+    done
+    printf '%s\n' "$resolved"
 }
 
+# yq filters shared by flattenConfig and findConfigErrors. yq has no 'def'.
+# atNodePosition: a window value or a 'panes' item:
+#   [<index>, <name>] or [<index>, <name>, "panes", <index>, "panes", ...].
+yqAtNodePosition='select((path | length) >= 2 and (path | length) % 2 == 0
+    and ([path | .[2:] | to_entries | .[] | select(.key % 2 == 0 and .value != "panes")] | length) == 0)'
+# isNode: a map or empty (YAML null: a pane with defaults).
+yqIsNode='select(tag == "!!map" or tag == "!!null")'
+# location: the path as text, like .[0].main.panes[1].
+yqLocation='("." + (path | map(if tag == "!!int" then "[" + to_string + "]" else "." + . end) | join("")) | sub("^\.\."; "."))'
+
 # Prints one line per node in pre-order, with one yq call.
-# Fields, separated by $sep: depth, window name, path, command.
+# Fields, separated by $sep: depth, window name, location, path, command.
+# Newlines in values become $newline, so each node stays on one line.
 sep=$'\037'
+newline=$'\036'
 flattenConfig(){
-    SEP=$sep yq -r '
+    SEP=$sep NEWLINE=$newline yq -r "
         explode(.)
-        | .. | select(tag == "!!map")
-        | select((path | length) == 2 or ((path | length) > 2 and (path | .[-2]) == "panes"))
-        | [((path | length) - 2) / 2, (path | .[1]), (.path // "."), (.cmd // "")]
+        | .. | $yqAtNodePosition | $yqIsNode
+        | [((path | length) - 2) / 2, (path | .[1]), $yqLocation, (.path // \".\"), (.cmd // \"\")]
+        | map(to_string | sub(\"\\n\"; strenv(NEWLINE)))
         | join(strenv(SEP))
-    ' "$configPath"
+    " "$configPath"
 }
 
 # Fills the node arrays from flattenConfig output.
 # In pre-order, a node's parent is the last node seen one level up.
 loadNodes(){
-    local depth name rawPath cmd parent parentPath
+    local depth name location rawPath cmd parent parentPath
     local lastAtDepth=()
     local i=0
-    while IFS=$sep read -r depth name rawPath cmd; do
+    while IFS=$sep read -r depth name location rawPath cmd; do
         if (( depth == 0 )); then
             parentPath=$HOME
             windows+=("$i")
@@ -215,8 +239,9 @@ loadNodes(){
         fi
         nodeDepth[i]=$depth
         nodeName[i]=$name
+        nodeLocation[i]=$location
         nodePath[i]=$(resolvePath "$parentPath" "$rawPath")
-        nodeCmd[i]=$cmd
+        nodeCmd[i]=${cmd//$newline/$'\n'}
         nodeChildren[i]=''
         lastAtDepth[depth]=$i
         i=$(( i + 1 ))
@@ -224,11 +249,134 @@ loadNodes(){
 }
 
 plan=$(flattenConfig)
+if [[ -n $plan ]]; then
+    loadNodes <<< "$plan"
+fi
+
+# ---------------------------------------------------------------------------
+# Validate
+# ---------------------------------------------------------------------------
+
+# Prints one line per structure error, like ".[0].main: unknown key 'pane'".
+# yq prints a string literal even when the select before it matched
+# nothing, so each check collects its matches in an array and builds
+# the messages with map.
+findConfigErrors(){
+    yq -r "
+        explode(.) | (
+            ([select(tag != \"!!seq\") | tag]
+                | map(\"top level: must be a list of windows, not \" + .) | .[]),
+            ([select(tag == \"!!seq\" and length == 0)]
+                | map(\"top level: no windows\") | .[]),
+            ([select(tag == \"!!seq\") | .[] | select(tag != \"!!map\") | {\"loc\": $yqLocation, \"tag\": tag}]
+                | map(.loc + \": window must be '<name>: ...', not \" + .tag) | .[]),
+            ([.. | $yqAtNodePosition | select(tag != \"!!map\" and tag != \"!!null\") | {\"loc\": $yqLocation, \"tag\": tag}]
+                | map(.loc + \": must be a map or empty, not \" + .tag) | .[]),
+            (.. | $yqAtNodePosition | select(tag == \"!!map\") | $yqLocation as \$loc | (
+                ([keys | .[] | select(. != \"path\" and . != \"cmd\" and . != \"panes\")]
+                    | map(\$loc + \": unknown key '\" + . + \"'\") | .[]),
+                ([select(has(\"path\")) | .path | select(tag == \"!!map\" or tag == \"!!seq\") | tag]
+                    | map(\$loc + \".path: must be text, not \" + .) | .[]),
+                ([select(has(\"cmd\")) | .cmd | select(tag == \"!!map\" or tag == \"!!seq\") | tag]
+                    | map(\$loc + \".cmd: must be text, not \" + .) | .[]),
+                ([select(has(\"panes\")) | .panes | select(tag != \"!!seq\" and tag != \"!!null\") | tag]
+                    | map(\$loc + \".panes: must be a list, not \" + .) | .[]),
+                ([select(has(\"cmd\") and has(\"panes\")) | select((.panes | tag) == \"!!seq\" and (.panes | length) > 0)]
+                    | map(\$loc + \".cmd: ignored, the node has panes\") | .[])
+            ))
+        )
+    " "$configPath"
+}
+
+# Prints one line per leaf whose path is not a folder.
+# tmux starts such a pane in $HOME without a warning.
+findPathErrors(){
+    local node
+    for node in "${!nodeDepth[@]}"; do
+        if [[ -z ${nodeChildren[node]} && ! -d ${nodePath[node]} ]]; then
+            echo "${nodeLocation[node]}.path: no such folder: ${nodePath[node]}"
+        fi
+    done
+}
+
+# tildePath <path>: $HOME as ~.
+tildePath(){
+    case "$1" in
+        "$HOME") echo '~' ;;
+        "$HOME"/*) echo "~${1#"$HOME"}" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Dim text on a terminal only.
+if [[ -t 1 ]]; then dim=$'\e[2m'; reset=$'\e[0m'; else dim=''; reset=''; fi
+
+# nodeLabel <node>
+# A parent shows its split direction. A leaf shows its start path and command.
+nodeLabel(){
+    local node=$1 label=''
+    if (( nodeDepth[node] == 0 )); then
+        label="${nodeName[node]}  "
+    fi
+    if [[ -n ${nodeChildren[node]} ]]; then
+        if (( nodeDepth[node] % 2 == 0 )); then label+='[side by side]'; else label+='[stacked]'; fi
+    else
+        label+=$(tildePath "${nodePath[node]}")
+        [[ -d ${nodePath[node]} ]] || label+='  (no such folder)'
+        [[ -z ${nodeCmd[node]} ]] || label+="  \$ ${nodeCmd[node]//$'\n'/\\n}"
+    fi
+    printf '%s  %s%s%s\n' "$label" "$dim" "${nodeLocation[node]}" "$reset"
+}
+
+# printTree <node> <prefix>
+# Prints the children of <node> as a tree under it.
+printTree(){
+    local node=$1 prefix=$2
+    local children=(${nodeChildren[node]:-})
+    local k last
+    for k in "${!children[@]}"; do
+        last=$(( k == ${#children[@]} - 1 ))
+        if (( last )); then
+            printf '%s└── %s' "${prefix}" "$(nodeLabel "${children[k]}")"
+            echo
+            printTree "${children[k]}" "${prefix}    "
+        else
+            printf '%s├── %s' "${prefix}" "$(nodeLabel "${children[k]}")"
+            echo
+            printTree "${children[k]}" "${prefix}│   "
+        fi
+    done
+}
+
+if [[ $action == validate ]]; then
+    # Sort by location: errors of one node are together.
+    errors=$( { findConfigErrors; findPathErrors; } | sort -s -t: -k1,1)
+    leaves=0
+    for node in "${!nodeDepth[@]}"; do
+        [[ -n ${nodeChildren[node]} ]] || leaves=$(( leaves + 1 ))
+    done
+
+    echo "Config: $configPath"
+    echo "Layout: ${#windows[@]} windows, $leaves panes"
+    for window in ${windows[@]+"${windows[@]}"}; do
+        echo
+        nodeLabel "$window"
+        printTree "$window" ''
+    done
+    echo
+    if [[ -n $errors ]]; then
+        echo "Errors:"
+        sed 's/^/    /' <<< "$errors"
+        exit 1
+    fi
+    echo "No errors"
+    exit 0
+fi
+
 if [[ -z $plan ]]; then
     echo "No windows in $configPath" >&2
     exit 1
 fi
-loadNodes <<< "$plan"
 
 # ---------------------------------------------------------------------------
 # Layout
