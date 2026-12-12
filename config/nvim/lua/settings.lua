@@ -3,6 +3,13 @@
 C-n Multi-line edit
 C-s Start completion (insert mode)
 
+grt Go to type definition
+gri Go to implementation
+grr View references
+grx Codelens
+gra Code action
+grn Rename symbol
+
 --]]
 
 -- Keymap
@@ -31,10 +38,10 @@ vim.keymap.set('n', '<leader><leader>', ':update<cr>')    -- Quick save
 vim.keymap.set('n', '<leader>=', 'mzgg=G`z')              -- Reindent buffer
 vim.keymap.set('n', '<leader>a', 'A')                     -- Easy A
 vim.keymap.set("n", '<leader>*', "<cmd>lua require('fzf-lua').grep_cword()<CR>", { silent = true })      -- Search for current word
-vim.keymap.set("n", "<leader>b", "<cmd>lua require('fzf-lua').lines()<CR>", { silent = true })           -- Search open buffers
-vim.keymap.set("n", "<leader>f", "<cmd>lua require('fzf-lua').blines()<CR>", { silent = true })          -- Search current buffer
-vim.keymap.set("n", "<leader>G", "<cmd>lua require('fzf-lua').grep({search=''})<CR>", { silent = true }) -- Search file contents
-vim.keymap.set("n", "<leader>o", "<cmd>lua require('fzf-lua').files()<CR>", { silent = true })           -- Search file names
+vim.keymap.set("n", '<leader>b', "<cmd>lua require('fzf-lua').lines()<CR>", { silent = true })           -- Search open buffers
+vim.keymap.set("n", '<leader>f', "<cmd>lua require('fzf-lua').blines()<CR>", { silent = true })          -- Search current buffer
+vim.keymap.set("n", '<leader>G', "<cmd>lua require('fzf-lua').grep({search=''})<CR>", { silent = true }) -- Search file contents
+vim.keymap.set("n", '<leader>o', "<cmd>lua require('fzf-lua').files()<CR>", { silent = true })           -- Search file names
 vim.keymap.set('n', '<leader>n', ':NvimTreeFindFile<cr>') -- Find file in file tree
 vim.keymap.set('n', '<leader>N', ':NvimTreeToggle<cr>')   -- Toggle file tree
 vim.keymap.set('n', '<leader>q', ':bp<bar>bd#<cr>')       -- Close buffer
@@ -52,11 +59,11 @@ vim.keymap.set('n', '<leader>ss', '<c-w>r')               -- Split swap
 
 -- Git
 vim.keymap.set('n', '<leader>ga', ':!gaa<cr>')            -- Git add all
-vim.keymap.set("n", '<leader>gs', "<cmd>lua require('fzf-lua').git_status()<CR>", { silent = true })   -- Git status
-vim.keymap.set("n", '<leader>gl', "<cmd>lua require('fzf-lua').git_commits()<CR>", { silent = true })  -- Git log
+vim.keymap.set('n', '<leader>gs', "<cmd>lua require('fzf-lua').git_status()<CR>", { silent = true })   -- Git status
+vim.keymap.set('n', '<leader>gl', "<cmd>lua require('fzf-lua').git_commits()<CR>", { silent = true })  -- Git log
 vim.keymap.set("n", '<leader>gt', "<cmd>lua require('fzf-lua').git_bcommits()<CR>", { silent = true }) -- Git file log
 vim.keymap.set('n', '<leader>gb', ':Git blame<cr>')       -- Git blame
-vim.keymap.set('n', '<leader>gd', ':Gitsigns diff<cr>')    -- Git diff
+vim.keymap.set('n', '<leader>gd', ':Gitsigns diff<cr>')   -- Git diff
 vim.keymap.set('n', '<leader>gh', function()              -- Toggle highlighting
     vim.cmd('Gitsigns toggle_linehl')
     vim.cmd('Gitsigns toggle_numhl')
@@ -67,9 +74,8 @@ vim.keymap.set('n', '<leader>xx', '<cmd>Trouble diagnostics toggle<cr>')
 vim.keymap.set('n', '<leader>xd', '<cmd>Trouble diagnostics toggle filter.buf=0<cr>')
 vim.keymap.set('n', '<leader>xl', '<cmd>Trouble loclist toggle<cr>')
 vim.keymap.set('n', '<leader>xq', '<cmd>Trouble qflist toggle<cr>')
-vim.keymap.set('n', 'gR', '<cmd>Trouble lsp_references toggle<cr>')
 
--- JSON
+-- JSON reformat
 vim.keymap.set("v", "<leader>js", [[:'<, '>!python3 -c "import sys, json; print(json.dumps(json.load(sys.stdin), indent=2, sort_keys=True))"<cr>]])
 
 -- LSP actions
@@ -81,11 +87,6 @@ vim.api.nvim_create_autocmd('LspAttach', {
         end
 
         bufmap('n', 'K', '<cmd>lua vim.lsp.buf.hover()<cr>')            -- Displays hover information about the symbol under the cursor
-        bufmap('n', 'gd', '<cmd>lua vim.lsp.buf.definition()<cr>')      -- Jump to the definition
-        bufmap('n', 'gi', '<cmd>lua vim.lsp.buf.implementation()<cr>')  -- Lists all the implementations for the symbol under the cursor
-        bufmap('n', 'go', '<cmd>lua vim.lsp.buf.type_definition()<cr>') -- Jumps to the definition of the type symbol
-        bufmap('n', 'gr', '<cmd>lua vim.lsp.buf.references()<cr>')      -- Lists all the references 
-        bufmap('n', '<F2>', '<cmd>lua vim.lsp.buf.rename()<cr>')        -- Renames all references to the symbol under the cursor
     end
 })
 

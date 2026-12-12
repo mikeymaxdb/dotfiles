@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+#
+# Lists, adds, shows and checks off items in a TODO.md file.
+# In a git repo, also lists TODO comments in the repo files.
+#
+# Usage: todo                List items, then TODO comments (in a git repo).
+#        todo add <text>     Add an open item after the last item.
+#        todo show <number>  Print item <number> and its details as Markdown.
+#        todo done <number>  Mark item <number> as done.
+#
+# Finds TODO.md in the current directory, then in the git root.
+# If neither exists, 'todo add' asks to create it: in the git root in a
+# repo, else here. 'todo' then shows only the TODO comments.
+#
+# Format:
+# - [ ] <item>               # open item: top-level list item, numbered
+#     - <detail>             # indented lines below an item are its details,
+#     - <detail>             # for the person or agent who does the item
+# - [x] <item>               # done item: 'todo' shows it without details
+#
+# A top-level item starts at column 0 with '-', '*' or '+' and a space.
+# An item without a checkbox is open.
+# Items are not deleted, so an item keeps its number while items are only
+# added. Moving or deleting items by hand changes the numbers.
+# Lines that are not in a top-level item (headings, text) are kept,
+# but 'todo' does not show them.
+# The comment scan reads tracked and untracked files, not ignored files.
+
+set -euo pipefail
+
+fileName="TODO.md"
+
+# Split so that this script does not match its own scan.
+tag="TO""DO"
+commentPattern="(#|//|--|/\\*|\\*|;|<!--)[[:space:]]*${tag}([^[:alnum:]_]|\$)"
+
+usage(){
+    echo "Usage: todo" >&2
+    echo "       todo add <text>" >&2
+    echo "       todo show <number>" >&2
+    echo "       todo done <number>" >&2
+    exit 2
+}
+
+fail(){
+    echo "todo: $*" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# File lookup
+# ---------------------------------------------------------------------------
+
+# Empty outside a git repo.
+gitRoot(){
+    git rev-parse --show-toplevel 2>/dev/null || true
+}
+
+# Empty if no file is found.
+findFile(){
+    local root="$1"
+    if [ -f "$PWD/$fileName" ]; then
+        echo "$PWD/$fileName"
+    elif [ -n "$root" ] && [ -f "$root/$fileName" ]; then
+        echo "$root/$fileName"
+    fi
+}
+
+defaultPath(){
+    local root="$1"
+    echo "${root:-$PWD}/$fileName"
+}
+
+# Returns 1 if the user says no or cannot be asked.
+askCreate(){
+    local path="$1" reply
+    [ -t 0 ] || { echo "todo: no $fileName found" >&2; return 1; }
+    read -r -p "No $fileName found. Create $path? [y/N] " reply
+    case "$reply" in
+        y|Y|yes|YES) : > "$path" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prints the file path. Returns 1 if there is no file.
+resolveFile(){
+    local root="$1" path
+    path="$(findFile "$root")"
+    if [ -z "$path" ]; then
+        path="$(defaultPath "$root")"
+        askCreate "$path" || return 1
+    fi
+    echo "$path"
+}
+
+# ---------------------------------------------------------------------------
+# Items
+# ---------------------------------------------------------------------------
+
+# A top-level item starts at column 0 with a list marker and a space.
+itemPattern='^[-*+][ \t]'
+
+# Shared awk code. Item lines match "re".
+awkItem='
+    function isDone(line) { return line ~ /^[-*+][ \t]+\[[xX]\]([ \t]|$)/ }
+    # Item text without the list marker and checkbox.
+    function itemText(line) {
+        sub(/^[-*+][ \t]+/, "", line)
+        sub(/^\[[ xX]\]([ \t]+|$)/, "", line)
+        return line
+    }
+'
+
+countItems(){
+    grep -c -E "$itemPattern" "$1" || true
+}
+
+# Fails unless n is the number of an item in the file.
+checkNumber(){
+    local file="$1" n="$2" count
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || fail "not an item number: $n"
+    count="$(countItems "$file")"
+    [ "$n" -le "$count" ] || fail "no item $n ($count items)"
+}
+
+printItems(){
+    local file="$1"
+    FILE="$file" awk -v re="$itemPattern" "$awkItem"'
+        $0 ~ re { if (isDone($0)) done++; else open++ }
+        END { printf "%s (%d open, %d done)\n", ENVIRON["FILE"], open, done }
+    ' "$file"
+    # Blank lines do not end an item; other unindented lines do.
+    awk -v re="$itemPattern" "$awkItem"'
+        $0 ~ re {
+            n++
+            done = isDone($0)
+            printf "%4d  [%s] %s\n", n, done ? "x" : " ", itemText($0)
+            inItem = !done
+            next
+        }
+        !NF { next }
+        /^[ \t]/ { if (inItem) printf "          %s\n", $0; next }
+        { inItem = 0 }
+    ' "$file"
+}
+
+# Prints the lines of item n as they are in the file, without trailing
+# blank lines.
+showItem(){
+    local file="$1" n="$2"
+    awk -v n="$n" -v re="$itemPattern" '
+        !inItem { if ($0 ~ re && ++i == n) { inItem = 1; print }; next }
+        !NF { buf = buf "\n"; next }
+        /^[ \t]/ { printf "%s", buf; buf = ""; print; next }
+        { exit }
+    ' "$file"
+}
+
+# Line number of the last line of the last item, or 0 if there are no items.
+lastItemLine(){
+    awk -v re="$itemPattern" '
+        $0 ~ re { last = NR; inItem = 1; next }
+        !NF { next }
+        /^[ \t]/ && inItem { last = NR; next }
+        { inItem = 0 }
+        END { print last + 0 }
+    ' "$1"
+}
+
+# Prints the file with "- [ ] text" after the last item, or at the end.
+withItem(){
+    local file="$1" text="$2" at
+    at="$(lastItemLine "$file")"
+    # ENVIRON, not -v: -v would expand backslash escapes in the text.
+    ITEM="- [ ] $text" awk -v at="$at" '
+        BEGIN { item = ENVIRON["ITEM"] }
+        { print }
+        NR == at { print item }
+        END { if (at == 0) print item }
+    ' "$file"
+}
+
+# Prints the file with item n marked done. Keeps the list marker.
+withDone(){
+    local file="$1" n="$2"
+    awk -v n="$n" -v re="$itemPattern" "$awkItem"'
+        $0 ~ re && ++i == n { $0 = substr($0, 1, 1) " [x] " itemText($0) }
+        { print }
+    ' "$file"
+}
+
+# Write in place to keep the file mode and links.
+replaceFile(){
+    local file="$1" tmp="$2"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+}
+
+addItem(){
+    local file="$1" text="$2" tmp
+    tmp="$(mktemp)"
+    withItem "$file" "$text" > "$tmp"
+    replaceFile "$file" "$tmp"
+    echo "Added $(countItems "$file"): $text"
+}
+
+doneItem(){
+    local file="$1" n="$2" line tmp
+    checkNumber "$file" "$n"
+    line="$(showItem "$file" "$n" | head -n 1)"
+    if awk "$awkItem"'{ exit !isDone($0) }' <<< "$line"; then
+        fail "item $n is already done"
+    fi
+    tmp="$(mktemp)"
+    withDone "$file" "$n" > "$tmp"
+    replaceFile "$file" "$tmp"
+    echo "Done $n: $(awk "$awkItem"'{ print itemText($0) }' <<< "$line")"
+}
+
+# ---------------------------------------------------------------------------
+# Comment scan
+# ---------------------------------------------------------------------------
+
+printComments(){
+    local root="$1" matches
+    matches="$(git -C "$root" grep --untracked -n -I -E "$commentPattern" \
+        -- ":(exclude,glob)**/$fileName" 2>/dev/null \
+        | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/\1 /' || true)"
+    if [ -z "$matches" ]; then
+        echo "$tag comments (0)"
+    else
+        echo "$tag comments ($(grep -c '' <<< "$matches"))"
+        echo "$matches" | sed 's/^/    /'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+root="$(gitRoot)"
+
+case "${1:-}" in
+    "")
+        [ $# -le 1 ] || usage
+        file="$(findFile "$root")"
+        [ -z "$file" ] || printItems "$file"
+        if [ -n "$root" ]; then
+            [ -z "$file" ] || echo
+            printComments "$root"
+        elif [ -z "$file" ]; then
+            fail "no $fileName found"
+        fi
+        ;;
+    add)
+        shift
+        [ $# -gt 0 ] || usage
+        text="$*"
+        text="${text//$'\n'/ }"
+        [ -n "${text// /}" ] || fail "empty item"
+        file="$(resolveFile "$root")" || exit 1
+        addItem "$file" "$text"
+        ;;
+    show|done)
+        [ $# -eq 2 ] || usage
+        file="$(findFile "$root")"
+        [ -n "$file" ] || fail "no $fileName found"
+        if [ "$1" = show ]; then
+            checkNumber "$file" "$2"
+            showItem "$file" "$2"
+        else
+            doneItem "$file" "$2"
+        fi
+        ;;
+    -h|--help)
+        usage
+        ;;
+    *)
+        usage
+        ;;
+esac
